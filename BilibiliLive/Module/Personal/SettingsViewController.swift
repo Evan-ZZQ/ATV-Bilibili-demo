@@ -192,6 +192,14 @@ class SettingsViewController: UIViewController {
                 }
                 Toggle(title: "Avc优先(卡顿尝试开启)", setting: Settings.preferAvc, onChange: Settings.preferAvc.toggle())
                 Toggle(title: "多 CDN 并发加速", setting: Settings.multiCDNEnabled, onChange: Settings.multiCDNEnabled.toggle())
+                Toggle(title: "起播自动测速选线", setting: Settings.autoPickFastestCDN, onChange: Settings.autoPickFastestCDN.toggle())
+                TextField(title: "手动指定 CDN host",
+                          message: "只填域名（如 upos-sz-mirror08c.bilivideo.com），留空为自动。必须是当前视频候选节点之一，否则忽略。",
+                          current: Settings.preferredCDNHost,
+                          placeholder: "留空为自动")
+                {
+                    Settings.preferredCDNHost = $0 ?? ""
+                }
                 Toggle(title: "无损音频和杜比全景声", setting: Settings.losslessAudio, onChange: Settings.losslessAudio.toggle())
                 Toggle(title: "匹配视频内容", setting: Settings.contentMatch, onChange: Settings.contentMatch.toggle())
                 Toggle(title: "仅在HDR视频匹配视频内容", setting: Settings.contentMatchOnlyInHDR, onChange: Settings.contentMatchOnlyInHDR.toggle())

@@ -115,6 +115,7 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
         if !cdnProbeReport.isEmpty {
             lines.append(cdnProbeReport)
         }
+        lines.append(Logger.lastDiagnostic)
         return lines.joined(separator: "\n")
     }
 
@@ -550,15 +551,23 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
         lastStreamIndex = streamIndex
 
         var resolvedHost = preferredHost
-        // 加速模式使用下载器内的 CDN 动态调度，不再重复执行旧版起播测速
-        if resolvedHost == nil, mode != .accelerated {
-            let candidates = primaryCDNCandidates(from: urlInfo, maxQuality: maxQuality, streamIndex: streamIndex)
-            if let best = await CDNDiagnostics.pickFastestHost(urls: candidates) {
-                resolvedHost = best
-                Logger.info("[cdn] 起播选用 host: \(best)")
+        if resolvedHost == nil {
+            let candidates = CDNPolicy.rankedCandidates(
+                primaryCDNCandidates(from: urlInfo, maxQuality: maxQuality, streamIndex: streamIndex)
+            )
+            // 优先级：外部指定 > 用户手动指定 > 自动测速。
+            if let manual = CDNPolicy.manualHost(from: candidates) {
+                resolvedHost = manual
+                Logger.info("[cdn] 使用手动指定 host: \(manual)")
+            } else if mode == .accelerated {
+                // 加速模式使用下载器内的 CDN 动态调度，不再重复执行旧版起播测速
+                Logger.info("[cdn] 加速模式：跳过起播测速，由下载器动态调度")
+            } else if Settings.autoPickFastestCDN, !candidates.isEmpty {
+                if let best = await CDNDiagnostics.pickFastestHost(urls: candidates) {
+                    resolvedHost = best
+                    Logger.info("[cdn] 起播选用 host: \(best)")
+                }
             }
-        } else if mode == .accelerated {
-            Logger.info("[cdn] 加速模式：跳过起播测速，由下载器动态调度")
         }
 
         return try await PlayerMediaFactory.prepare(aid: playData.aid,

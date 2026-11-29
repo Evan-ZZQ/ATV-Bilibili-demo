@@ -201,7 +201,7 @@ class VideoPlayerViewModel {
 
                 clipInfos = playData.clip_info_list
             } else {
-                playData = try await WebRequest.requestPlayUrl(aid: aid, cid: cid, options: playContextMode.requestOptions)
+                playData = try await WebRequest.requestPlayUrlWithFallback(aid: aid, cid: cid, options: playContextMode.requestOptions)
             }
 
             let info = await infoReq
@@ -320,7 +320,6 @@ class VideoPlayerViewModel {
         }
 
         let danmu = DanmuViewPlugin(provider: danmuProvider)
-        let upnp = BUpnpPlugin(duration: data.detail?.View.duration)
         let debug = DebugPlugin()
         debug.additionDebugInfo = { [weak playplugin] in
             playplugin?.networkDebugInfo ?? ""
@@ -345,7 +344,7 @@ class VideoPlayerViewModel {
         }
 
         // SpeedChangerPlugin creates the shared settings menu that later plugins extend.
-        var plugins: [CommonPlayerPlugin] = [playSpeed, playplugin, danmu, upnp, debug, playlist]
+        var plugins: [CommonPlayerPlugin] = [playSpeed, playplugin, danmu, debug, playlist]
 
         if !data.isBangumi, let detail = data.detail {
             let infoTabs = VideoPlayerInfoTabsPlugin(detail: detail,

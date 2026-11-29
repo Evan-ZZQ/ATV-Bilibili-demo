@@ -12,8 +12,23 @@ import SwiftyJSON
 
 enum RequestError: Error {
     case networkFail
+    /// HTTP 层错误（B 站风控常返回 412，Alamofire 默认不会把它当作 failure）
+    case httpStatus(code: Int)
     case statusFail(code: Int, message: String)
     case decodeFail(message: String)
+
+    var isRetryable: Bool {
+        switch self {
+        case .networkFail:
+            return true
+        case let .httpStatus(code):
+            return [412, 429, 500, 502, 503, 504].contains(code)
+        case let .statusFail(code, _):
+            return [-352, -412, -509].contains(code)
+        case .decodeFail:
+            return false
+        }
+    }
 }
 
 enum ValidationError: Error {
@@ -58,6 +73,8 @@ enum WebRequest {
         static let coin = "https://api.bilibili.com/x/web-interface/coin/add"
         static let playerInfo = "https://api.bilibili.com/x/player/wbi/v2"
         static let playUrl = "https://api.bilibili.com/x/player/wbi/playurl"
+        /// 未签名备用端点：WBI 端点被 412 拦截时尝试
+        static let playUrlLegacy = "https://api.bilibili.com/x/player/playurl"
         static let pcgPlayUrl = "https://api.bilibili.com/pgc/player/web/playurl"
         static let bangumiSeason = "https://bangumi.bilibili.com/view/web_api/season"
         static let userEpisodeInfo = "https://api.bilibili.com/pgc/season/episode/web/info"
@@ -103,6 +120,15 @@ enum WebRequest {
         session.sessionConfiguration.timeoutIntervalForRequest = 10
 
         let completionHandler: (AFDataResponse<Data>) -> Void = { response in
+            // 风控拦截常返回 HTTP 412 且 body 是 HTML；Alamofire 默认不会视为 failure。
+            if let status = response.response?.statusCode, (400..<600).contains(status) {
+                if status == 412 {
+                    WebRequest.clearWbiCaches()
+                    Logger.warn("[request] HTTP 412, WBI 缓存已清空: \(url)")
+                }
+                complete?(.failure(.httpStatus(code: status)))
+                return
+            }
             switch response.result {
             case let .success(data):
                 complete?(.success(data))
@@ -150,8 +176,12 @@ enum WebRequest {
                     // Handle captcha validation error (-352)
                     if errorCode == -352 {
                         Logger.warn("WbiSign error (code=-352), clearing cache. URL: \(url)")
-                        WbiKeysCache.shared.clear()
+                        WebRequest.clearWbiCaches()
                     }
+                    Logger.record(endpoint: String(describing: url), httpStatus: nil, bizCode: errorCode,
+                                  hasWRid: parameters["w_rid"] != nil,
+                                  cookieCount: CookieHandler.shared.currentStoredCookies().count,
+                                  qn: parameters["qn"] as? Int, attempt: 1)
 
                     complete?(.failure(.statusFail(code: errorCode, message: message)))
                     return
@@ -502,6 +532,84 @@ extension WebRequest {
                                               "fnver": 0,
                                               "fnval": options.fnval,
                                               "otype": "json"])
+    }
+
+    /// 2026 风控加固：WBI playurl → 未签名 playurl → PGC playurl 依次回退。
+    /// 每个端点内部做有限退避重试；命中 412/-352 会清空 WBI 缓存再试。
+    static func requestPlayUrlWithFallback(aid: Int, cid: Int, options: PlayURLRequestOptions = .regular) async throws -> VideoPlayURLInfo {
+        struct Candidate {
+            let url: String
+            let dataObj: String
+        }
+
+        let candidates = [
+            Candidate(url: EndPoint.playUrl, dataObj: "data"),
+            Candidate(url: EndPoint.playUrlLegacy, dataObj: "data"),
+            Candidate(url: EndPoint.pcgPlayUrl, dataObj: "result"),
+        ]
+
+        var lastError: Error?
+        for candidate in candidates {
+            var parameters: Parameters = [
+                "avid": aid,
+                "cid": cid,
+                "qn": options.qn,
+                "fnver": 0,
+                "fnval": options.fnval,
+                "otype": "json",
+            ]
+            if options.supportMultiAudio {
+                parameters["support_multi_audio"] = true
+            }
+            if options.enableFourK {
+                parameters["fourk"] = 1
+            }
+
+            var attempt = 0
+            do {
+                return try await BiliRetry.run {
+                    attempt += 1
+                    do {
+                        return try await request(url: candidate.url,
+                                                 parameters: parameters,
+                                                 dataObj: candidate.dataObj)
+                    } catch let error as RequestError {
+                        var httpStatus: Int?
+                        var bizCode: Int?
+                        switch error {
+                        case let .httpStatus(code):
+                            httpStatus = code
+                            if code == 412 {
+                                WebRequest.clearWbiCaches()
+                            }
+                        case let .statusFail(code, _):
+                            bizCode = code
+                            if code == -352 {
+                                WebRequest.clearWbiCaches()
+                            }
+                        default:
+                            break
+                        }
+                        Logger.record(endpoint: candidate.url,
+                                      httpStatus: httpStatus,
+                                      bizCode: bizCode,
+                                      hasWRid: parameters["w_rid"] != nil,
+                                      cookieCount: CookieHandler.shared.currentStoredCookies().count,
+                                      qn: options.qn,
+                                      attempt: attempt)
+                        // 鉴权失败不是网络问题，没必要重试或换端点。
+                        if case let .statusFail(code, _) = error, code == -101 {
+                            throw error
+                        }
+                        throw error
+                    }
+                }
+            } catch {
+                lastError = error
+                Logger.warn("[playurl] \(candidate.url) 失败: \(error)")
+            }
+        }
+        throw lastError ?? RequestError.networkFail
     }
 
     static func requestPcgPlayUrl(aid: Int, cid: Int, options: PlayURLRequestOptions = .regular) async throws -> VideoPlayURLInfo {

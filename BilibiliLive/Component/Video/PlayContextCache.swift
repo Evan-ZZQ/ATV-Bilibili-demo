@@ -100,9 +100,9 @@ actor PlayContextCache {
                                                                      cid: resolvedPlayInfo.cid ?? 0,
                                                                      options: mode.requestOptions)
             } else {
-                playURLInfo = try await WebRequest.requestPlayUrl(aid: resolvedPlayInfo.aid,
-                                                                  cid: resolvedPlayInfo.cid ?? 0,
-                                                                  options: mode.requestOptions)
+                playURLInfo = try await WebRequest.requestPlayUrlWithFallback(aid: resolvedPlayInfo.aid,
+                                                                              cid: resolvedPlayInfo.cid ?? 0,
+                                                                              options: mode.requestOptions)
             }
             try Task.checkCancellation()
 

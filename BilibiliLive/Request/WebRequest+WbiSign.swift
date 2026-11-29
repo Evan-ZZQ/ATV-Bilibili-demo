@@ -11,6 +11,12 @@ import Foundation
 import SwiftyJSON
 
 extension WebRequest {
+    // WBI key 刷新 single-flight：并发进入多个视频时只刷新一次，其余请求排队等同一份结果。
+    private typealias WbiKeyResult = Result<(imgKey: String, subKey: String, refresh: Bool), Error>
+    private static let wbiLock = NSLock()
+    private static var wbiRefreshing = false
+    private static var wbiPending: [(WbiKeyResult) -> Void] = []
+
     static func addWbiSign(method: HTTPMethod = .get,
                            url: URLConvertible,
                            parameters: Parameters = [:],
@@ -43,13 +49,6 @@ extension WebRequest {
 
     // https://github.com/SocialSisterYi/bilibili-API-collect/blob/master/docs/misc/sign/wbi.md#Swift
     private static func biliWbiSign(param: String, completion: @escaping (String?) -> Void) {
-        // WebId Cache
-        class WebIdCache {
-            var webId: String?
-
-            static let shared = WebIdCache()
-        }
-
         func getWebId(needRefresh: Bool = false, completion: @escaping (String?) -> Void) {
             if let cached = WebIdCache.shared.webId, !needRefresh {
                 completion(cached)
@@ -135,10 +134,11 @@ extension WebRequest {
             return params
         }
 
-        func getWbiKeys(completion: @escaping (Result<(imgKey: String, subKey: String, refresh: Bool), Error>) -> Void) {
-            if let imgKey = WbiKeysCache.shared.imgKey,
-               let subKey = WbiKeysCache.shared.subKey,
-               let lastUpdate = WbiKeysCache.shared.lastUpdate,
+        func getWbiKeys(completion: @escaping (WbiKeyResult) -> Void) {
+            let cached = WbiKeysCache.shared.snapshot()
+            if let imgKey = cached.imgKey,
+               let subKey = cached.subKey,
+               let lastUpdate = cached.lastUpdate,
                Date().timeIntervalSince(lastUpdate) < 60 * 60 * 2,
                Calendar.current.isDate(Date(), inSameDayAs: lastUpdate)
             {
@@ -146,12 +146,37 @@ extension WebRequest {
                 return
             }
 
+            wbiLock.lock()
+            if wbiRefreshing {
+                wbiPending.append(completion)
+                wbiLock.unlock()
+                return
+            }
+            wbiRefreshing = true
+            wbiLock.unlock()
+
+            func finish(_ result: WbiKeyResult) {
+                wbiLock.lock()
+                wbiRefreshing = false
+                let waiting = wbiPending
+                wbiPending.removeAll()
+                wbiLock.unlock()
+                completion(result)
+                waiting.forEach { $0(result) }
+            }
+
             let headers: HTTPHeaders = [
                 "User-Agent": Keys.userAgent,
                 "Referer": Keys.referer,
             ]
 
-            AF.request("https://api.bilibili.com/x/web-interface/nav", headers: headers).responseData { response in
+            // 海外网络下带 Cookie 的 nav 更容易触发 412，取签名材料不需要登录态。
+            NoCookieSession.session.request("https://api.bilibili.com/x/web-interface/nav", headers: headers).responseData { response in
+                if let status = response.response?.statusCode, (400..<600).contains(status) {
+                    Logger.warn("[wbi] nav HTTP \(status)")
+                    finish(.failure(RequestError.httpStatus(code: status)))
+                    return
+                }
                 switch response.result {
                 case let .success(value):
                     let json = JSON(value)
@@ -159,12 +184,14 @@ extension WebRequest {
                     let subURL = json["data"]["wbi_img"]["sub_url"].string ?? ""
                     let imgKey = imgURL.components(separatedBy: "/").last?.components(separatedBy: ".").first ?? ""
                     let subKey = subURL.components(separatedBy: "/").last?.components(separatedBy: ".").first ?? ""
-                    WbiKeysCache.shared.imgKey = imgKey
-                    WbiKeysCache.shared.subKey = subKey
-                    WbiKeysCache.shared.lastUpdate = Date()
-                    completion(.success((imgKey, subKey, true)))
+                    guard !imgKey.isEmpty, !subKey.isEmpty else {
+                        finish(.failure(RequestError.decodeFail(message: "empty wbi keys")))
+                        return
+                    }
+                    WbiKeysCache.shared.update(imgKey: imgKey, subKey: subKey)
+                    finish(.success((imgKey, subKey, true)))
                 case let .failure(error):
-                    completion(.failure(error))
+                    finish(.failure(error))
                 }
             }
         }
@@ -222,21 +249,73 @@ extension WebRequest {
         }
     }
 
-    // MARK: - WbiKeys Cache
+    // MARK: - Caches
+
+    /// live.bilibili.com 页面里的 access_id（w_webid）。
+    /// 放到扩展作用域，便于 HTTP 412 时和 WBI key 一起失效。
+    class WebIdCache {
+        private let lock = NSLock()
+        private var _webId: String?
+
+        var webId: String? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return _webId
+            }
+            set {
+                lock.lock()
+                _webId = newValue
+                lock.unlock()
+            }
+        }
+
+        static let shared = WebIdCache()
+
+        private init() {}
+
+        func clear() {
+            webId = nil
+        }
+    }
 
     class WbiKeysCache {
-        var imgKey: String?
-        var subKey: String?
-        var lastUpdate: Date?
+        private let lock = NSLock()
+        private var _imgKey: String?
+        private var _subKey: String?
+        private var _lastUpdate: Date?
 
         static let shared = WbiKeysCache()
 
         private init() {}
 
-        func clear() {
-            imgKey = nil
-            subKey = nil
-            lastUpdate = nil
+        /// 一次加锁取出一致的快照，避免读到清空中途的状态。
+        func snapshot() -> (imgKey: String?, subKey: String?, lastUpdate: Date?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (_imgKey, _subKey, _lastUpdate)
         }
+
+        func update(imgKey: String, subKey: String) {
+            lock.lock()
+            _imgKey = imgKey
+            _subKey = subKey
+            _lastUpdate = Date()
+            lock.unlock()
+        }
+
+        func clear() {
+            lock.lock()
+            _imgKey = nil
+            _subKey = nil
+            _lastUpdate = nil
+            lock.unlock()
+        }
+    }
+
+    /// 风控命中（412 / -352）后调用，强制下次请求重新取签名材料。
+    static func clearWbiCaches() {
+        WbiKeysCache.shared.clear()
+        WebIdCache.shared.clear()
     }
 }

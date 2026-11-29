@@ -60,6 +60,14 @@ enum Settings {
     @UserDefault("Settings.multiCDNEnabled", defaultValue: false)
     static var multiCDNEnabled: Bool
 
+    /// 起播时自动对候选 CDN 做轻量测速，选实测最快的节点。默认开启以保持原有行为。
+    @UserDefault("Settings.autoPickFastestCDN", defaultValue: true)
+    static var autoPickFastestCDN: Bool
+
+    /// 手动指定 CDN host（只填域名，不填协议和路径）。留空表示不指定。
+    @UserDefault("Settings.preferredCDNHost", defaultValue: "")
+    static var preferredCDNHost: String
+
     @UserDefault("Settings.danmuMask", defaultValue: true)
     static var danmuMask: Bool
 
@@ -81,7 +89,7 @@ enum Settings {
     @UserDefault("DLNA.uuid", defaultValue: "")
     static var uuid: String
 
-    @UserDefault("DLNA.enable", defaultValue: true)
+    @UserDefault("DLNA.enable", defaultValue: false)
     static var enableDLNA: Bool
 
     @UserDefault("Settings.continouslyPlay", defaultValue: true)
