@@ -69,12 +69,10 @@ enum TabBarPage: String, CaseIterable, Codable {
     }
 
     static var defaultTabBarPages: [TabBarPage] {
-        // 第一版自用：只保留点播相关入口，直播/TV推荐不出现在主 Tab。
-        [.feed, .hot, .ranking, .favorite, .search, .personal]
+        [.live, .feed, .hot, .ranking, .follows, .favorite, .personal, .search]
     }
 
     static var allConfigurablePages: [TabBarPage] {
-        // 自定义 Tab 时也不暴露直播与 TV 推荐。
-        allCases.filter { $0 != .live && $0 != .tvRecommend }
+        return allCases
     }
 }
